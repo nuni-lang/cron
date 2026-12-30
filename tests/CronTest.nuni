@@ -1,0 +1,216 @@
+module CronTest exposing (changes, errors, ends, reading, times, waiting)
+
+import Cell
+import Cron
+import Cron.Wait as Wait
+import Duration exposing (Duration)
+import Expect
+import Instant exposing (Instant)
+import Stream
+import Task exposing (Task)
+import Test exposing (Test, describe, test)
+import Zone exposing (Zone)
+
+
+moment : String -> Instant
+moment iso =
+    Instant.fromIso iso |> Maybe.withDefault (Instant.fromUnix Duration.zero)
+
+
+{-| The next ones after a moment, as clocks there show them.
+-}
+after : Zone -> String -> Int -> String -> List String
+after zone source count from =
+    let
+        cron =
+            Cron.mustCompile source
+
+        go left at found =
+            if left == 0 then
+                List.reverse found
+
+            else
+                case Cron.next zone cron at of
+                    Just due ->
+                        go (left - 1) due (String.left 16 (Zone.toIso zone due) :: found)
+
+                    Nothing ->
+                        List.reverse found
+    in
+    go count (moment from) []
+
+
+times : Test
+times =
+    let
+        says source from wanted =
+            test source <|
+                \_ -> after Zone.utc source (List.length wanted) from |> Expect.equal wanted
+    in
+    describe "the next ones in UTC"
+        [ says "30 2 * * *" "2026-12-29T02:30:00Z" [ "2026-12-30T02:30", "2026-12-31T02:30", "2027-01-01T02:30" ]
+        , says "* * * * *" "2026-12-31T23:58:59.999999Z" [ "2026-12-31T23:59", "2027-01-01T00:00" ]
+        , says "*/35 * * * *" "2026-01-01T00:00:00Z" [ "2026-01-01T00:35", "2026-01-01T01:00", "2026-01-01T01:35" ]
+        , says "0 8-18/4,20 * * *" "2026-01-01T09:00:00Z" [ "2026-01-01T12:00", "2026-01-01T16:00", "2026-01-01T20:00", "2026-01-02T08:00" ]
+        , says "0 0 31 * *" "2026-01-31T00:00:00Z" [ "2026-03-31T00:00", "2026-05-31T00:00", "2026-07-31T00:00" ]
+        , says "0 0 29 2 *" "2096-01-01T00:00:00Z" [ "2096-02-29T00:00", "2104-02-29T00:00", "2108-02-29T00:00" ]
+        , says "0 0 29 2 *" "1896-03-01T00:00:00Z" [ "1904-02-29T00:00" ]
+        , says "0 0 * jan Mon" "2026-01-20T00:00:00Z" [ "2026-01-26T00:00", "2027-01-04T00:00" ]
+        , says "0 0 * * 5-7" "2026-12-29T00:00:00Z" [ "2027-01-01T00:00", "2027-01-02T00:00", "2027-01-03T00:00", "2027-01-08T00:00" ]
+        , says "0 0 * * 7" "2026-12-29T00:00:00Z" [ "2027-01-03T00:00" ]
+        , says "0 0 * * SUN,3" "2026-12-29T00:00:00Z" [ "2026-12-30T00:00", "2027-01-03T00:00" ]
+        , says "0 0 * * */2" "2026-12-29T00:00:00Z" [ "2026-12-31T00:00", "2027-01-02T00:00", "2027-01-03T00:00" ]
+        , says "0 0 */2 * *" "2026-01-30T00:00:00Z" [ "2026-01-31T00:00", "2026-02-01T00:00", "2026-02-03T00:00" ]
+        , says "@hourly" "2026-12-29T00:00:00Z" [ "2026-12-29T01:00" ]
+        , says "@daily" "2026-12-29T00:00:00Z" [ "2026-12-30T00:00" ]
+        , says "@weekly" "2026-12-29T00:00:00Z" [ "2027-01-03T00:00" ]
+        , says "@monthly" "2026-12-29T00:00:00Z" [ "2027-01-01T00:00", "2027-02-01T00:00" ]
+        , says "@yearly" "2026-12-29T00:00:00Z" [ "2027-01-01T00:00", "2028-01-01T00:00" ]
+        , says " \t05  04\t* * * " "2026-12-29T00:00:00Z" [ "2026-12-29T04:05" ]
+        , says "0 0 1 1 *" "0004-03-15T00:00:00Z" [ "0005-01-01T00:00" ]
+        ]
+
+
+{-| What clocks there show, with the difference to UTC.
+-}
+changes : Test
+changes =
+    let
+        says place source from wanted =
+            Test.task (place ++ " " ++ source) <|
+                do
+                    zone <- Zone.named place |> Task.mapError Zone.errorToString
+                    let
+                        go left at found =
+                            case (if left == 0 then Nothing else Cron.next zone (Cron.mustCompile source) at) of
+                                Just due ->
+                                    go (left - 1) due (String.dropLeft 11 (Zone.toIso zone due) :: found)
+
+                                Nothing ->
+                                    List.reverse found
+                    Task.succeed (go (List.length wanted) (moment from) [] |> Expect.equal wanted)
+    in
+    describe "when clocks are changed"
+        [ says "Europe/Berlin" "0,30 2,3 * * *" "2024-03-31T00:00:00Z" [ "03:00:00+02:00", "03:30:00+02:00", "02:00:00+02:00" ]
+        , says "Europe/Berlin" "30 2 * * *" "2024-03-31T01:10:00Z" [ "03:30:00+02:00", "02:30:00+02:00" ]
+        , says "Europe/Berlin" "0 */2 * * *" "2024-03-30T22:30:00Z" [ "00:00:00+01:00", "03:00:00+02:00", "04:00:00+02:00", "06:00:00+02:00" ]
+        , says "Europe/Berlin" "0 */2 * * *" "2024-10-26T21:30:00Z" [ "00:00:00+02:00", "02:00:00+02:00", "04:00:00+01:00" ]
+        , says "Europe/Berlin" "*/30 * * * *" "2024-10-27T00:00:00Z" [ "02:30:00+02:00", "02:00:00+01:00", "02:30:00+01:00", "03:00:00+01:00" ]
+        , says "Europe/Berlin" "*/30 0-23 * * *" "2024-10-27T00:00:00Z" [ "02:30:00+02:00", "02:00:00+01:00" ]
+        , says "Europe/Berlin" "30 * * * *" "2024-03-31T00:00:00Z" [ "01:30:00+01:00", "03:30:00+02:00" ]
+        , says "Europe/Berlin" "30 2 * * *" "2024-10-27T00:00:00Z" [ "02:30:00+02:00", "02:30:00+01:00" ]
+        , says "America/Sao_Paulo" "@daily" "2018-11-03T12:00:00Z" [ "01:00:00-02:00", "00:00:00-02:00" ]
+        , says "Pacific/Apia" "0 12 * * FRI" "2011-12-24T00:00:00Z" [ "12:00:00+14:00", "12:00:00+14:00" ]
+        , says "Pacific/Apia" "0 12 * * *" "2011-12-29T10:00:00Z" [ "12:00:00-10:00", "12:00:00+14:00", "12:00:00+14:00" ]
+        , says "Australia/Lord_Howe" "15 2 * * *" "2024-10-05T12:00:00Z" [ "02:45:00+11:00", "02:15:00+11:00" ]
+        , says "Australia/Lord_Howe" "45 1 * * *" "2024-04-06T13:00:00Z" [ "01:45:00+11:00", "01:45:00+10:30" ]
+        ]
+
+
+ends : Test
+ends =
+    test "the end of time" <|
+        \_ ->
+            let
+                last =
+                    Instant.fromUnix (Duration.seconds 9000000000000)
+
+                before =
+                    Instant.subtract (Duration.microseconds 1) last
+
+                ask source from =
+                    Cron.next Zone.utc (Cron.mustCompile source) from
+            in
+            [ ask "0 16 * * *" before, ask "1 16 * * *" before, ask "0 16 * * *" last, ask "* * * * *" last, ask "0 0 29 2 *" before ]
+                |> Expect.equal [ Just last, Nothing, Nothing, Nothing, Nothing ]
+
+
+reading : Test
+reading =
+    describe "a schedule"
+        [ test "keeps its text and is equal by it" <|
+            \_ -> ( Cron.toString (Cron.mustCompile " @daily"), Cron.mustCompile "@daily" == Cron.mustCompile "0 0 * * *", Cron.mustCompile "@daily" == Cron.mustCompile "@daily" ) |> Expect.equal ( " @daily", False, True )
+        , test "may be written in several ways" <|
+            \_ ->
+                [ ( "*/1 0-23 1-31/1 * *", "* * * * *" ), ( "0 0 * JAN,FEB,MAR 0", "0 0 * 1-3 7" ), ( "0 0 * * 0-7", "0 0 * * *" ), ( "0 0 31 FEB,MAR *", "0 0 31 3 *" ) ]
+                    |> List.filter (\( one, other ) -> after Zone.utc one 50 "2026-01-01T00:00:00Z" /= after Zone.utc other 50 "2026-01-01T00:00:00Z")
+                    |> Expect.equal []
+        ]
+
+
+errors : Test
+errors =
+    let
+        says source message =
+            test source <|
+                \_ -> Cron.fromString source |> Result.map Cron.toString |> Result.mapError Cron.errorToString |> Expect.equal (Err message)
+
+        together =
+            "a day of the month and a day of the week together are read as `and` by some and as `or` by others; one of them has to be `*`"
+
+        after_ =
+            "`*` is all of them already, so nothing can come after it"
+    in
+    describe "no schedule"
+        [ says "0 25 * * *" "column 3: an hour is from 0 to 23"
+        , says "60 * * * *" "column 1: a minute is from 0 to 59"
+        , says "99999999999999999999 * * * *" "column 1: a minute is from 0 to 59"
+        , says "0 0 0 * *" "column 5: a day of the month is from 1 to 31"
+        , says "0 0 * 13 *" "column 7: a month is from 1 to 12, or such as `FEB`"
+        , says "0 0 * * 8" "column 9: a day of the week is from 0 to 7, or such as `MON`"
+        , says "0 0 * * MONDAY" "column 9: a day of the week is from 0 to 7, or such as `MON`"
+        , says "0 0 13 * 5" ("column 10: " ++ together)
+        , says "0 0 */2 * 5" ("column 11: " ++ together)
+        , says "0 0 1-31 * MON" ("column 12: " ++ together)
+        , says "0 0 31 2,4 *" "column 5: no month of these has such a day"
+        , says "0 0 30 FEB *" "column 5: no month of these has such a day"
+        , says "5/15 * * * *" "column 1: a step is for `*` or for a range, such as `*/15` or `5-59/15`"
+        , says "0 22-2 * * *" "column 3: this goes past the end; write it as two, such as `22-23,0-2`, or with each one, such as `FRI,SAT,SUN`"
+        , says "0 0 * * FRI-SUN" "column 9: this goes past the end; write it as two, such as `22-23,0-2`, or with each one, such as `FRI,SAT,SUN`"
+        , says "*/90 * * * *" "column 3: this step has to be from 1 to 59, or it would be only the first"
+        , says "*/0 * * * *" "column 3: this step has to be from 1 to 59, or it would be only the first"
+        , says "0 0 * * */7" "column 11: this step has to be from 1 to 6, or it would be only the first"
+        , says "*,5 * * * *" ("column 2: " ++ after_)
+        , says "*/5,7 * * * *" ("column 4: " ++ after_)
+        , says "0 0 0 1 1 *" "column 5: a day of the month is from 1 to 31"
+        , says "0 0 1 1 * 2027" "column 11: there are more than five parts; seconds, years and commands have no place here"
+        , says "@reboot" "column 1: expected `@hourly`, `@daily`, `@weekly`, `@monthly` or `@yearly`"
+        ]
+
+
+{-| A clock that shows these times, one after the other, and how long it was asked to sleep.
+-}
+waiting : Test
+waiting =
+    let
+        shows source readings count wanted =
+            Test.task (source ++ " with the clock at " ++ String.join " " readings) <|
+                do
+                    left <- Cell.new readings
+                    slept <- Cell.new []
+                    let
+                        now =
+                            do
+                                shown <- Cell.update (\all -> ( List.drop 1 all, List.head all )) left
+                                case shown of
+                                    Just one ->
+                                        Task.succeed (moment ("2026-12-29T" ++ one ++ "Z"))
+
+                                    Nothing ->
+                                        Task.fail "the clock was asked too often"
+
+                        sleep duration =
+                            Cell.update (\all -> ( List.push (Duration.inWholeSeconds duration) all, () )) slept
+                    due <- Wait.stream { now = now, sleep = sleep } (Cron.next Zone.utc (Cron.mustCompile source)) |> Stream.take count |> Stream.toList
+                    pauses <- Cell.read slept
+                    Task.succeed (( List.map (Instant.toIso >> String.dropLeft 11 >> String.left 5) due, pauses ) |> Expect.equal wanted)
+    in
+    describe "a stream"
+        [ shows "*/2 * * * *" [ "09:58:10", "09:58:10", "09:59:10", "10:00:00.000200" ] 1 ( [ "10:00" ], [ 60, 50 ] )
+        , shows "* * * * *" [ "09:59:59", "10:00:00", "10:00:01", "10:00:01", "10:01:00" ] 2 ( [ "10:00", "10:01" ], [ 59 ] )
+        , shows "* * * * *" [ "09:59:59", "10:00:00", "10:02:20", "10:02:20" ] 2 ( [ "10:00", "10:02" ], [] )
+        , shows "* * * * *" [ "09:59:30", "11:15:20", "11:15:20" ] 1 ( [ "11:15" ], [] )
+        , shows "0 * * * *" [ "09:59:30", "11:15:20", "12:00:00" ] 1 ( [ "12:00" ], [] )
+        , shows "* * * * *" [ "09:59:30", "10:01:00", "10:01:00" ] 1 ( [ "10:01" ], [] )
+        , shows "0 * * * *" [ "09:59:30", "10:00:00", "09:30:00", "09:30:00", "11:00:00" ] 2 ( [ "10:00", "11:00" ], [ 60 ] )
+        ]

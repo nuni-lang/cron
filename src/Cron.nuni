@@ -1,0 +1,169 @@
+module Cron exposing
+    ( Cron, mustCompile, fromString, toString
+    , Error, errorParts, errorToString
+    , next, stream
+    )
+
+{-| When something is due that is done again and again, written as `crontab` has it:
+
+    nightly : Cron
+    nightly =
+        Cron.mustCompile "30 2 * * *"
+
+    main : Task String ()
+    main =
+        do
+            zone <- Zone.named "Europe/Berlin" |> Task.mapError Zone.errorToString
+            Cron.stream zone nightly
+                |> Stream.forEach (\due -> Console.print ("backup of " ++ Zone.toIso zone due))
+
+
+# Schedules
+
+A schedule has five parts: minute, hour, day of the month, month and day of the week.
+
+    *                      each
+    5   1-5   1,15   1-5,10    one, from one to another, several
+    */15   8-18/2          each 15th from the first on, each second from 8 to 18
+    JAN … DEC   SUN … SAT  names of months and days, also small; Sunday is 0 and 7
+    @hourly                0 * * * *
+    @daily                 0 0 * * *
+    @weekly                0 0 * * 0
+    @monthly               0 0 1 * *
+    @yearly                0 0 1 1 *
+
+A step begins again in each hour, day or month: `*/35` is at :00 and :35. What other programs read in different ways is an error, above all a day of the month together with a day of the week.
+
+@docs Cron, mustCompile, fromString, toString
+
+
+# What is wrong with a schedule
+
+@docs Error, errorParts, errorToString
+
+
+# When it is due
+
+@docs next, stream
+
+
+# When clocks are changed
+
+In spring some times are not there, and in autumn some are there twice.
+
+If a schedule is for all 24 hours, it is about how often: it is due whenever the clock there shows one of its minutes. `*/15 * * * *` goes on each quarter of an hour, in both of the hours in autumn.
+
+If not, it is about times of the day, and each time of a day counts once. One that is not there is as much later as the clocks were put forward, so 02:30 is 03:30, and of two it is the first. That is what `Zone.instant` does. Two that are then at the same moment
+are one. With `Zone.utc` there is none of that.
+
+-}
+
+import Cron.Next as Next
+import Cron.Syntax as Syntax exposing (Schedule)
+import Cron.Wait as Wait
+import Instant exposing (Instant)
+import Parser
+import Stream exposing (Stream)
+import Zone exposing (Zone)
+
+
+{-| A schedule that was read. Two are equal if their texts are, letter by letter.
+-}
+type Cron
+    = Cron { source : String, schedule : Schedule }
+
+
+instance Eq Cron where
+    eq (Cron one) (Cron other) =
+        one.source == other.source
+
+
+{-| For a schedule in the program, as a value outside of all functions. If it is wrong, the program stops and says why, before `main` begins.
+For one from anywhere else there is [`fromString`](#fromString).
+-}
+mustCompile : String -> Cron
+mustCompile source =
+    case fromString source of
+        Ok cron ->
+            cron
+
+        Err error ->
+            Debug.todo ("the schedule " ++ Debug.toString source ++ " is wrong: " ++ errorToString error)
+
+
+{-| For a schedule that somebody typed, or from a file.
+
+    Cron.fromString "0 25 * * *" |> Result.mapError Cron.errorToString
+        == Err "column 3: an hour is from 0 to 23"
+
+A date that never comes, such as the 31st of February, is an error too.
+
+-}
+fromString : String -> Result Error Cron
+fromString source =
+    case Parser.run Syntax.schedule source of
+        Ok schedule ->
+            Ok (Cron { source = source, schedule = schedule })
+
+        Err error ->
+            let
+                { column, reason } =
+                    Parser.errorParts error
+            in
+            Err (Error { column = column, reason = reason })
+
+
+{-| The text, as it was given.
+-}
+toString : Cron -> String
+toString (Cron { source }) =
+    source
+
+
+{-| Why a text is no schedule.
+-}
+type Error
+    = Error { column : Int, reason : String }
+
+
+instance Eq Error where
+    eq (Error one) (Error other) =
+        one == other
+
+
+{-| Where it is wrong, from 1, and why.
+-}
+errorParts : Error -> { column : Int, reason : String }
+errorParts (Error parts) =
+    parts
+
+
+{-| Such as `column 3: an hour is from 0 to 23`.
+-}
+errorToString : Error -> String
+errorToString (Error { column, reason }) =
+    "column " ++ String.fromInt column ++ ": " ++ reason
+
+
+{-| The first moment after another one when it is due there. `Nothing` only at the end of time, some 287,000 years from now.
+
+    Instant.fromIso "2026-12-29T18:00:00Z" |> Maybe.andThen (Cron.next Zone.utc nightly)
+        == Instant.fromIso "2026-12-30T02:30:00Z"
+
+-}
+next : Zone -> Cron -> Instant -> Maybe Instant
+next zone (Cron { schedule }) =
+    Next.next zone schedule
+
+
+{-| Each moment when it is due, once it has come, from when the stream begins.
+
+  - The one after it is looked for when somebody asks for it. So with `Stream.forEach` two never run at once, and what was due in the meantime is left out, but for what is less than a minute late.
+  - It looks at the clock at least once a minute, so it is right again soon after the computer slept or the clock was set.
+  - If the clock is set back, what has been does not come again. So if it was wrong and far ahead, nothing comes until that time.
+  - Two programs with the same schedule both do it.
+
+-}
+stream : Zone -> Cron -> Stream x Instant
+stream zone cron =
+    Wait.stream Wait.system (next zone cron)

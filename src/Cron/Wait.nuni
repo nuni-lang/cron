@@ -1,0 +1,76 @@
+module Cron.Wait exposing (Clock, stream, system)
+
+{-| Gives each moment when it has come. The clock is given to it, so that a test need not wait.
+-}
+
+import Duration exposing (Duration)
+import Instant exposing (Instant)
+import Stream exposing (Stream)
+import Task exposing (Task)
+
+
+type alias Clock x =
+    { now : Task x Instant, sleep : Duration -> Task x () }
+
+
+system : Clock x
+system =
+    { now = Task.defer (\_ -> Task.succeed (Instant.now ())), sleep = Task.sleep }
+
+
+{-| `last` is what was given last, or when it began. `seen` is the latest that the clock has shown, as it may be set back.
+-}
+type alias State =
+    { last : Instant, seen : Instant }
+
+
+stream : Clock x -> (Instant -> Maybe Instant) -> Stream x Instant
+stream clock next =
+    Stream.unfold
+        (\before ->
+            do
+                now <- clock.now
+                case before of
+                    Nothing ->
+                        upcoming clock next { last = now, seen = now }
+
+                    Just { last, seen } ->
+                        upcoming clock next { last = last, seen = max seen now }
+        )
+        Nothing
+
+
+{-| What is a minute late or more is left out.
+-}
+upcoming : Clock x -> (Instant -> Maybe Instant) -> State -> Task x (Maybe ( Instant, Maybe State ))
+upcoming clock next state =
+    case next (max state.last (Instant.subtract minute state.seen)) of
+        Nothing ->
+            Task.succeed Nothing
+
+        Just due ->
+            until clock next due state
+
+
+until : Clock x -> (Instant -> Maybe Instant) -> Instant -> State -> Task x (Maybe ( Instant, Maybe State ))
+until clock next due state =
+    do
+        now <- clock.now
+        let
+            newer =
+                { state | seen = max state.seen now }
+        if now < due then
+            do
+                clock.sleep (min minute (Instant.since now due))
+                until clock next due newer
+
+        else if Instant.since due now < minute then
+            Task.succeed (Just ( due, Just { newer | last = due } ))
+
+        else
+            upcoming clock next newer
+
+
+minute : Duration
+minute =
+    Duration.minutes 1

@@ -1,0 +1,7 @@
+[project]
+name = "nuni/cron"
+nuni = "0.1.0-alpha.5"
+exposed = ["Cron"]
+
+[dependencies]
+"nuni/parser" = { path = "../parser" }

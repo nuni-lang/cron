@@ -1,0 +1,255 @@
+module Cron.Syntax exposing (Schedule, has, schedule)
+
+{-| Reads the five parts. What is unclear, or read in different ways by other programs, is an error that says what to write instead.
+-}
+
+import Bitwise
+import Parser exposing (Parser)
+
+
+{-| Each part as a set of numbers, with one bit for each. Sunday is 0.
+-}
+type alias Schedule =
+    { minutes : Int, hours : Int, days : Int, months : Int, weekdays : Int }
+
+
+has : Int -> Int -> Bool
+has n set =
+    Bitwise.and (Bitwise.shiftRightLogicalBy n set) 1 == 1
+
+
+schedule : Parser Schedule
+schedule =
+    do
+        blanks
+        read <- Parser.oneOf [ short, parts ]
+        blanks
+        Parser.oneOf
+            [ Parser.end
+            , do
+                at <- Parser.offset
+                _ <- Parser.char (\c -> c /= '\n' && c /= '\r')
+                Parser.failAt at "there are more than five parts; seconds, years and commands have no place here"
+            ]
+        Parser.succeed read
+
+
+{-| Between two parts. A new line is none, as this is one line.
+-}
+isBlank : Char -> Bool
+isBlank c =
+    c == ' ' || c == '\t'
+
+
+blanks : Parser ()
+blanks =
+    Parser.while isBlank |> Parser.map (\_ -> ())
+
+
+gap : Parser ()
+gap =
+    Parser.while1 isBlank |> Parser.expecting "a space and the next of the five parts" |> Parser.map (\_ -> ())
+
+
+
+-- NAMES FOR ALL OF IT
+
+
+short : Parser Schedule
+short =
+    do
+        at <- Parser.offset
+        Parser.symbol "@"
+        name <- Parser.while Char.isAlpha
+        case name of
+            "hourly" ->
+                Parser.succeed { hourly | minutes = 1 }
+
+            "daily" ->
+                Parser.succeed daily
+
+            "weekly" ->
+                Parser.succeed { daily | weekdays = 1 }
+
+            "monthly" ->
+                Parser.succeed { daily | days = 2 }
+
+            "yearly" ->
+                Parser.succeed { daily | days = 2, months = 2 }
+
+            _ ->
+                Parser.failAt at "expected `@hourly`, `@daily`, `@weekly`, `@monthly` or `@yearly`"
+
+
+hourly : Schedule
+hourly =
+    { minutes = 1, hours = from 0 23, days = from 1 31, months = from 1 12, weekdays = from 0 6 }
+
+
+daily : Schedule
+daily =
+    { hourly | hours = 1 }
+
+
+
+-- THE FIVE PARTS
+
+
+type alias Part =
+    { what : String, first : Int, last : Int, names : List String }
+
+
+parts : Parser Schedule
+parts =
+    do
+        ( minutes, _ ) <- part { what = "a minute", first = 0, last = 59, names = [] }
+        gap
+        ( hours, _ ) <- part { what = "an hour", first = 0, last = 23, names = [] }
+        gap
+        daysAt <- Parser.offset
+        ( days, anyDay ) <- part { what = "a day of the month", first = 1, last = 31, names = [] }
+        gap
+        ( months, _ ) <- part { what = "a month", first = 1, last = 12, names = [ "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" ] }
+        gap
+        weekdaysAt <- Parser.offset
+        ( both, anyWeekday ) <- part { what = "a day of the week", first = 0, last = 7, names = [ "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" ] }
+        if not anyDay && not anyWeekday then
+            Parser.failAt weekdaysAt "a day of the month and a day of the week together are read as `and` by some and as `or` by others; one of them has to be `*`"
+
+        else if not (List.any (\month -> has month months && Bitwise.and days (from 1 (longest month)) /= 0) (List.range 1 12)) then
+            Parser.failAt daysAt "no month of these has such a day"
+
+        else
+            -- 7 is Sunday as well.
+            Parser.succeed { minutes = minutes, hours = hours, days = days, months = months, weekdays = Bitwise.or (Bitwise.and both 127) (Bitwise.shiftRightLogicalBy 7 both) }
+
+
+longest : Int -> Int
+longest month =
+    if month == 2 then
+        29
+
+    else if List.member month [ 4, 6, 9, 11 ] then
+        30
+
+    else
+        31
+
+
+{-| Its numbers, and whether it is just `*`.
+-}
+part : Part -> Parser ( Int, Bool )
+part of_ =
+    let
+        others set =
+            Parser.oneOf
+                [ do
+                    Parser.symbol ","
+                    more <- element of_
+                    others (Bitwise.or set more)
+                , Parser.succeed set
+                ]
+    in
+    Parser.oneOf
+        [ do
+            Parser.symbol "*"
+            step <- Parser.optional (stepIn of_.first (if of_.last == 7 then 6 else of_.last))
+            at <- Parser.offset
+            comma <- Parser.optional (Parser.symbol ",")
+            if comma /= Nothing then
+                Parser.failAt at "`*` is all of them already, so nothing can come after it"
+
+            else
+                Parser.succeed ( Maybe.withDefault (from of_.first (if of_.last == 7 then 6 else of_.last)) step, step == Nothing )
+        , do
+            one <- element of_
+            set <- others one
+            Parser.succeed ( set, False )
+        ]
+
+
+{-| `5`, `1-5` or `8-18/2`.
+-}
+element : Part -> Parser Int
+element of_ =
+    do
+        at <- Parser.offset
+        low <- value of_
+        to <- Parser.optional (Parser.symbol "-")
+        case to of
+            Just _ ->
+                do
+                    high <- value of_
+                    if high < low then
+                        Parser.failAt at "this goes past the end; write it as two, such as `22-23,0-2`, or with each one, such as `FRI,SAT,SUN`"
+
+                    else
+                        do
+                            step <- Parser.optional (stepIn low high)
+                            Parser.succeed (Maybe.withDefault (from low high) step)
+
+            Nothing ->
+                do
+                    slash <- Parser.optional (Parser.symbol "/")
+                    if slash == Nothing then
+                        Parser.succeed (Bitwise.shiftLeftBy low 1)
+
+                    else
+                        Parser.failAt at "a step is for `*` or for a range, such as `*/15` or `5-59/15`"
+
+
+{-| A number or a name of this part.
+-}
+value : Part -> Parser Int
+value { what, first, last, names } =
+    let
+        range =
+            what ++ " is from " ++ String.fromInt first ++ " to " ++ String.fromInt last
+
+        wrong at =
+            Parser.failAt at (range ++ (if List.isEmpty names then "" else ", or such as `" ++ (List.drop 1 names |> List.head |> Maybe.withDefault "") ++ "`"))
+    in
+    do
+        at <- Parser.offset
+        text <- Parser.while1 Char.isAlphaNum |> Parser.expecting what
+        case String.toInt text of
+            Just n ->
+                if n >= first && n <= last then
+                    Parser.succeed n
+
+                else
+                    wrong at
+
+            Nothing ->
+                case List.indexedMap Tuple.pair names |> List.filter (\( _, name ) -> name == String.toUpper text) of
+                    [ ( i, _ ) ] ->
+                        -- The names of months begin with 1, those of days with 0.
+                        Parser.succeed (first + i)
+
+                    _ ->
+                        wrong at
+
+
+{-| After a `/`: each so many from the first on.
+-}
+stepIn : Int -> Int -> Parser Int
+stepIn low high =
+    do
+        Parser.symbol "/"
+        at <- Parser.offset
+        text <- Parser.while1 Char.isDigit |> Parser.expecting "a number"
+        let
+            step =
+                String.toInt text |> Maybe.withDefault 0
+        if step < 1 || step > high - low then
+            Parser.failAt at ("this step has to be from 1 to " ++ String.fromInt (high - low) ++ ", or it would be only the first")
+
+        else
+            List.range low high |> List.filter (\n -> modBy step (n - low) == 0) |> List.foldl (\n set -> Bitwise.or set (Bitwise.shiftLeftBy n 1)) 0 |> Parser.succeed
+
+
+{-| All from one to another.
+-}
+from : Int -> Int -> Int
+from low high =
+    List.range low high |> List.foldl (\n set -> Bitwise.or set (Bitwise.shiftLeftBy n 1)) 0

@@ -1,0 +1,200 @@
+module Cron.Next exposing (next)
+
+{-| Finds when a schedule is due.
+
+It goes through the days and times that a calendar and a clock there would show, one after the other, and asks the zone at which moment each is. Those do not always come in the same order: when clocks are put forward, 02:30 is 03:30, after 03:00.
+So it only stops where nothing that comes later can be earlier.
+
+-}
+
+import Bitwise
+import Cron.Syntax exposing (Schedule, has)
+import Date exposing (Date)
+import Duration
+import Instant exposing (Instant)
+import Time
+import Zone exposing (Found(..), Local, Zone)
+
+
+{-| The first moment after this one.
+-}
+next : Zone -> Schedule -> Instant -> Maybe Instant
+next zone schedule after =
+    let
+        start =
+            minuteOf after - furthest - 1
+    in
+    search zone schedule (schedule.hours == allHours) after start Nothing
+
+
+{-| All 24. Then it is about how often, and else about a time of the day.
+-}
+allHours : Int
+allHours =
+    Bitwise.shiftLeftBy 24 1 - 1
+
+
+{-| In minutes: no clock is further than this from UTC. `Zone` says 100,000 seconds.
+-}
+furthest : Int
+furthest =
+    1667
+
+
+minuteOf : Instant -> Int
+minuteOf moment =
+    Duration.inWholeSeconds (Instant.toUnix moment) // 60
+
+
+{-| From a minute of the calendar on, counted from the start of 1970 there, with the best that was found until now.
+-}
+search : Zone -> Schedule -> Bool -> Instant -> Int -> Maybe Instant -> Maybe Instant
+search zone schedule isOften after from best =
+    case onCalendar schedule from of
+        Nothing ->
+            best
+
+        Just ( minute, local ) ->
+            if Maybe.map (\moment -> minute - furthest > minuteOf moment + 1) best == Just True then
+                best
+
+            else
+                moments zone isOften local
+                    |> List.filter (\moment -> moment > after)
+                    |> List.foldl earliest best
+                    |> search zone schedule isOften after (minute + 1)
+
+
+earliest : Instant -> Maybe Instant -> Maybe Instant
+earliest moment best =
+    case best of
+        Just other ->
+            Just (min moment other)
+
+        Nothing ->
+            Just moment
+
+
+{-| When it is due, for something that a calendar and a clock show.
+-}
+moments : Zone -> Bool -> Local -> List Instant
+moments zone isOften local =
+    (case Zone.find zone local of
+        Once moment ->
+            [ moment ]
+
+        Twice moment again ->
+            if isOften then
+                [ moment, again ]
+
+            else
+                [ moment ]
+
+        Never moment ->
+            if isOften then
+                []
+
+            else
+                [ moment ]
+    )
+        -- What is after the end of time is given as the end.
+        |> List.filter (\moment -> moment < end || Zone.at zone moment == local)
+
+
+{-| The last moment there is.
+-}
+end : Instant
+end =
+    Instant.fromUnix (Duration.seconds 9000000000000)
+
+
+
+-- THE CALENDAR
+
+
+{-| The first minute of the schedule from this one on, and what is shown then. `Nothing` at the end of the calendar.
+-}
+onCalendar : Schedule -> Int -> Maybe ( Int, Local )
+onCalendar schedule from =
+    let
+        day =
+            from // 1440 - (if modBy 1440 from /= 0 && from < 0 then 1 else 0)
+    in
+    case timeFrom schedule (modBy 1440 from) of
+        Just minute ->
+            case dayFrom schedule day of
+                Just found ->
+                    if found == day then
+                        shown day minute
+
+                    else
+                        firstOf schedule found
+
+                Nothing ->
+                    Nothing
+
+        Nothing ->
+            dayFrom schedule (day + 1) |> Maybe.andThen (firstOf schedule)
+
+
+firstOf : Schedule -> Int -> Maybe ( Int, Local )
+firstOf schedule day =
+    timeFrom schedule 0 |> Maybe.andThen (shown day)
+
+
+shown : Int -> Int -> Maybe ( Int, Local )
+shown day minute =
+    Time.from (minute // 60) (modBy 60 minute) |> Maybe.map (\time -> ( day * 1440 + minute, { date = Date.fromUnixDays day, time = time } ))
+
+
+{-| The first minute of a day from this one on.
+-}
+timeFrom : Schedule -> Int -> Maybe Int
+timeFrom schedule minute =
+    if minute >= 1440 then
+        Nothing
+
+    else if not (has (minute // 60) schedule.hours) then
+        timeFrom schedule ((minute // 60 + 1) * 60)
+
+    else if has (modBy 60 minute) schedule.minutes then
+        Just minute
+
+    else
+        timeFrom schedule (minute + 1)
+
+
+{-| The first day from this one on, where 1 January 1970, a Thursday, is 0. There is always one within 8 years, which is as long as a 29th of February can take.
+-}
+dayFrom : Schedule -> Int -> Maybe Int
+dayFrom schedule day =
+    let
+        date =
+            Date.fromUnixDays day
+    in
+    if Date.toUnixDays date < day then
+        Nothing
+
+    else if Date.toUnixDays date > day then
+        dayFrom schedule (Date.toUnixDays date)
+
+    else if not (has (Date.monthToInt (Date.month date)) schedule.months) then
+        dayFrom schedule (nextMonth date)
+
+    else if has (Date.day date) schedule.days && has (modBy 7 (day + 4)) schedule.weekdays then
+        Just day
+
+    else
+        dayFrom schedule (day + 1)
+
+
+{-| The first day of the month after this one.
+-}
+nextMonth : Date -> Int
+nextMonth date =
+    let
+        there =
+            Date.addMonths 1 date
+    in
+    -- At the end of the calendar that is no later month.
+    max (Date.toUnixDays date) (Date.toUnixDays there - Date.day there) + 1
