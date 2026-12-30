@@ -4,4 +4,4 @@ nuni = "0.1.0-alpha.5"
 exposed = ["Cron"]
 
 [dependencies]
-"nuni/parser" = { path = "../parser" }
+"nuni/parser" = { git = "https://github.com/nuni-lang/parser", version = "0.1.0" }

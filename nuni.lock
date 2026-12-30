@@ -1,0 +1,4 @@
+# `nuni add`, `remove` and `update` write this file.
+
+[packages]
+"nuni/parser" = { git = "https://github.com/nuni-lang/parser", version = "0.1.0", rev = "01a820d7206dca7d5141661d98897e473013581a", sha256 = "72eb0062526d40050d40aa1c68a1f09ee622f3bb87ac3e3f0a1a1236068056d5" }
