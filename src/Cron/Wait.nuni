@@ -18,57 +18,45 @@ system =
     { now = Task.defer (\_ -> Task.succeed (Instant.now ())), sleep = Task.sleep }
 
 
-{-| `last` is what was given last, or when it began. `seen` is the latest that the clock has shown, as it may be set back.
+{-| The state is what was given last. Nothing before it is given again, also if the clock is set back.
 -}
-type alias State =
-    { last : Instant, seen : Instant }
-
-
 stream : Clock x -> (Instant -> Maybe Instant) -> Stream x Instant
 stream clock next =
     Stream.unfold
         (\before ->
             do
                 now <- clock.now
-                case before of
-                    Nothing ->
-                        upcoming clock next { last = now, seen = now }
-
-                    Just { last, seen } ->
-                        upcoming clock next { last = last, seen = max seen now }
+                upcoming clock next (Maybe.withDefault now before) now
         )
         Nothing
 
 
 {-| What is a minute late or more is left out.
 -}
-upcoming : Clock x -> (Instant -> Maybe Instant) -> State -> Task x (Maybe ( Instant, Maybe State ))
-upcoming clock next state =
-    case next (max state.last (Instant.subtract minute state.seen)) of
+upcoming : Clock x -> (Instant -> Maybe Instant) -> Instant -> Instant -> Task x (Maybe ( Instant, Maybe Instant ))
+upcoming clock next last now =
+    case next (max last (Instant.subtract minute now)) of
         Nothing ->
             Task.succeed Nothing
 
         Just due ->
-            until clock next due state
+            until clock next last due
 
 
-until : Clock x -> (Instant -> Maybe Instant) -> Instant -> State -> Task x (Maybe ( Instant, Maybe State ))
-until clock next due state =
+until : Clock x -> (Instant -> Maybe Instant) -> Instant -> Instant -> Task x (Maybe ( Instant, Maybe Instant ))
+until clock next last due =
     do
         now <- clock.now
-        let
-            newer =
-                { state | seen = max state.seen now }
         if now < due then
             do
                 clock.sleep (min minute (Instant.since now due))
-                until clock next due newer
+                until clock next last due
 
         else if Instant.since due now < minute then
-            Task.succeed (Just ( due, Just { newer | last = due } ))
+            Task.succeed (Just ( due, Just due ))
 
         else
-            upcoming clock next newer
+            upcoming clock next last now
 
 
 minute : Duration

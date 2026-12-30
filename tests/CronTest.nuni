@@ -1,13 +1,13 @@
-module CronTest exposing (changes, errors, ends, reading, times, waiting)
+module CronTest exposing (behind, changes, errors, ends, reading, times, waiting)
 
 import Cell
 import Cron
 import Cron.Wait as Wait
-import Duration exposing (Duration)
+import Duration
 import Expect
 import Instant exposing (Instant)
 import Stream
-import Task exposing (Task)
+import Task
 import Test exposing (Test, describe, test)
 import Zone exposing (Zone)
 
@@ -107,6 +107,19 @@ changes =
         ]
 
 
+{-| The day there is not yet over when it is in UTC.
+-}
+behind : Test
+behind =
+    Test.task "the same day, in a zone behind UTC" <|
+        do
+            zone <- Zone.named "America/New_York" |> Task.mapError Zone.errorToString
+            Task.succeed
+                (List.map (\from -> after zone "0 20 * * *" 1 from) [ "2026-01-01T23:00:00Z", "1969-06-01T23:59:00Z" ]
+                    |> Expect.equal [ [ "2026-01-01T20:00" ], [ "1969-06-01T20:00" ] ]
+                )
+
+
 ends : Test
 ends =
     test "the end of time" <|
@@ -132,7 +145,7 @@ reading =
             \_ -> ( Cron.toString (Cron.mustCompile " @daily"), Cron.mustCompile "@daily" == Cron.mustCompile "0 0 * * *", Cron.mustCompile "@daily" == Cron.mustCompile "@daily" ) |> Expect.equal ( " @daily", False, True )
         , test "may be written in several ways" <|
             \_ ->
-                [ ( "*/1 0-23 1-31/1 * *", "* * * * *" ), ( "0 0 * JAN,FEB,MAR 0", "0 0 * 1-3 7" ), ( "0 0 * * 0-7", "0 0 * * *" ), ( "0 0 31 FEB,MAR *", "0 0 31 3 *" ) ]
+                [ ( "*/1 0-23 1-31/1 * *", "* * * * *" ), ( "0 0 * JAN,FEB,MAR 0", "0 0 * 1-3 7" ), ( "0 0 * * 0-7", "0 0 * * *" ), ( "5-5 * * * *", "5 * * * *" ), ( "0 0 31 FEB,MAR *", "0 0 31 3 *" ) ]
                     |> List.filter (\( one, other ) -> after Zone.utc one 50 "2026-01-01T00:00:00Z" /= after Zone.utc other 50 "2026-01-01T00:00:00Z")
                     |> Expect.equal []
         ]
@@ -212,5 +225,6 @@ waiting =
         , shows "* * * * *" [ "09:59:30", "11:15:20", "11:15:20" ] 1 ( [ "11:15" ], [] )
         , shows "0 * * * *" [ "09:59:30", "11:15:20", "12:00:00" ] 1 ( [ "12:00" ], [] )
         , shows "* * * * *" [ "09:59:30", "10:01:00", "10:01:00" ] 1 ( [ "10:01" ], [] )
+        , shows "0 * * * *" [ "09:59:30", "11:15:20", "09:00:00", "12:00:00" ] 1 ( [ "12:00" ], [ 60 ] )
         , shows "0 * * * *" [ "09:59:30", "10:00:00", "09:30:00", "09:30:00", "11:00:00" ] 2 ( [ "10:00", "11:00" ], [ 60 ] )
         ]
